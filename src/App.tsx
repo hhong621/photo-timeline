@@ -15,11 +15,18 @@ import { photos, type Photo } from './photos'
 import { TimeScrubber } from './TimeScrubber'
 import { easeOutCubicAt, easeOutQuad } from './easing'
 import {
+  isFastConnection,
+  preloadHeroSrc,
+  scheduleIdleWork,
+} from './preloadHero'
+import {
   getCrossedTickRatios,
   getTimelineSnapRatios,
   getTimelineTickRatios,
   nearestSnapRatio,
 } from './timelineScale'
+
+const HERO_PRELOAD_NEARBY = 4
 
 const SNAP_SCROLL_MS = 300
 const TRACK_SNAP_IDLE_MS = 160
@@ -123,6 +130,11 @@ function PhotoFrame({
   const portraitThumb = variant === 'thumb' && portrait
   const portraitHero = variant === 'hero' && portrait
 
+  useEffect(() => {
+    if (variant !== 'hero' && !useHeroSrc) return
+    void preloadHeroSrc(photo.heroSrc)
+  }, [photo.heroSrc, useHeroSrc, variant])
+
   return (
     <img
       className={`photo-frame photo-frame--${variant}${portraitThumb ? ' photo-frame--thumb-portrait' : ''}${portraitHero ? ' photo-frame--hero-portrait' : ''}`}
@@ -188,13 +200,21 @@ function App() {
     y: 0,
   })
 
-  const onThumbPointerDown = useCallback((event: React.PointerEvent) => {
-    thumbPointerRef.current = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-    }
+  const warmHero = useCallback((photo: Photo) => {
+    void preloadHeroSrc(photo.heroSrc)
   }, [])
+
+  const onThumbPointerDown = useCallback(
+    (photo: Photo, event: React.PointerEvent) => {
+      warmHero(photo)
+      thumbPointerRef.current = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+      }
+    },
+    [warmHero],
+  )
 
   const onThumbPointerUp = useCallback((event: React.PointerEvent) => {
     const start = thumbPointerRef.current
@@ -473,21 +493,35 @@ function App() {
   }, [commitClose])
 
   useEffect(() => {
-    if (selected) {
-      closeRequestedRef.current = false
-      setLayoutPhotoId(selected.id)
-      setStageOpen(true)
-      setHeroLayoutSettled(!isMobileHeroLayout)
-      setShowMeta(true)
-      if (closeTimerRef.current) {
-        clearTimeout(closeTimerRef.current)
-        closeTimerRef.current = null
-      }
-      if (!isMobileHeroLayout) return
+    if (!selected) return
+
+    closeRequestedRef.current = false
+    setLayoutPhotoId(selected.id)
+    setStageOpen(true)
+    setHeroLayoutSettled(!isMobileHeroLayout)
+    setShowMeta(false)
+
+    let cancelled = false
+    void preloadHeroSrc(selected.heroSrc).then(() => {
+      if (!cancelled) setShowMeta(true)
+    })
+
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+
+    const cleanups: (() => void)[] = [() => { cancelled = true }]
+
+    if (isMobileHeroLayout) {
       const layoutFallback = window.setTimeout(() => {
         setHeroLayoutSettled((settled) => settled || true)
       }, 700)
-      return () => clearTimeout(layoutFallback)
+      cleanups.push(() => clearTimeout(layoutFallback))
+    }
+
+    return () => {
+      for (const cleanup of cleanups) cleanup()
     }
   }, [selected?.id, isMobileHeroLayout])
 
@@ -553,6 +587,25 @@ function App() {
 
     return () => observer.disconnect()
   }, [syncScrollRatio])
+
+  useEffect(() => {
+    if (photos.length === 0) return
+    const center = Math.round(scrollRatio * (photos.length - 1))
+    const lo = Math.max(0, center - HERO_PRELOAD_NEARBY)
+    const hi = Math.min(photos.length - 1, center + HERO_PRELOAD_NEARBY)
+    for (let i = lo; i <= hi; i += 1) {
+      void preloadHeroSrc(photos[i].heroSrc)
+    }
+  }, [scrollRatio])
+
+  useEffect(() => {
+    if (!isFastConnection()) return
+    return scheduleIdleWork(() => {
+      for (const photo of photos) {
+        void preloadHeroSrc(photo.heroSrc)
+      }
+    })
+  }, [])
 
   useEffect(() => {
     if (!selected) return
@@ -693,7 +746,8 @@ function App() {
                   role="listitem"
                   className={`timeline-item${isSelected ? ' timeline-item--selected' : ''}${isMorphing ? ' timeline-item--layout-source' : ''}`}
                   onClick={() => setSelected(photo)}
-                  onPointerDown={onThumbPointerDown}
+                  onPointerEnter={() => warmHero(photo)}
+                  onPointerDown={(event) => onThumbPointerDown(photo, event)}
                   onPointerUp={onThumbPointerUp}
                   aria-pressed={isSelected}
                   aria-label={`${photo.label}, ${photo.date}`}
